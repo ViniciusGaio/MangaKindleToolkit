@@ -37,6 +37,7 @@ class ConversionSettings:
 
     manga_name: str
     author: str
+    resize_to_kindle: bool
 
 
 def _apply_sanitizer(label: str, raw: str) -> str:
@@ -125,8 +126,33 @@ def _configure_conversion(root_folder: str) -> Optional[ConversionSettings]:
     author = _prompt_required("Author name")
 
     say()
+    say(
+        "Adjusting images to 3:4 improves Kindle display, "
+        "but increases processing time."
+    )
+    resize_answer = read_input(
+        "Adjust image aspect ratio to 3:4 (Kindle standard)? (Y/N)"
+    ).strip()
+
+    if resize_answer.lower() == "/reset":
+        request_restart()
+
+    resize_to_kindle = is_yes(resize_answer)
+    if resize_to_kindle:
+        print_color("3:4 adjustment enabled.", "green")
+    else:
+        print_color(
+            "3:4 adjustment disabled; images keep their original aspect ratio.",
+            "yellow",
+        )
+
+    say()
     print_color("MOBI files will be generated after processing.", "green")
-    return ConversionSettings(manga_name=manga_name, author=author)
+    return ConversionSettings(
+        manga_name=manga_name,
+        author=author,
+        resize_to_kindle=resize_to_kindle,
+    )
 
 
 def _run_conversion(config: OrganizerConfig, settings: ConversionSettings) -> None:
@@ -146,6 +172,7 @@ def _run_conversion(config: OrganizerConfig, settings: ConversionSettings) -> No
         output_dir=output_dir,
         manga_name=settings.manga_name,
         author=settings.author,
+        resize_to_kindle=settings.resize_to_kindle,
     )
 
 

@@ -88,8 +88,8 @@ def build_title(manga_name: str, volume_name: str) -> str:
 def get_kindle_dimensions(width: int, height: int) -> tuple[int, int]:
     """Return the closest 3:4 dimensions to the original resolution.
 
-    Kept for completeness; the resize call is currently disabled in the
-    conversion flow (see ``process_volume``).
+    The target keeps (or increases) both original dimensions, so larger
+    source images stay high-resolution instead of being forced to 600x800.
     """
     target_height = max(height, round(width / KINDLE_ASPECT_RATIO))
     target_width = round(target_height * KINDLE_ASPECT_RATIO)
@@ -148,10 +148,7 @@ def rotate_image_counter_clockwise(img_path: Path, output_path: Path) -> None:
 
 
 def resize_to_kindle_dimensions(img_path: Path, output_path: Path) -> None:
-    """Resize the image to the closest 3:4 resolution, preserving detail.
-
-    NOTE: kept from the original converter, but intentionally not called yet.
-    """
+    """Resize the image to the closest 3:4 resolution, preserving detail."""
     Image = _load_pil()
     with Image.open(img_path) as img:
         width, height = img.size
@@ -164,7 +161,9 @@ def resize_to_kindle_dimensions(img_path: Path, output_path: Path) -> None:
                 (target_width, target_height), Image.Resampling.LANCZOS
             )
 
-        _save_as_png(resized, output_path)
+    # Save only after the source file is closed. This avoids file-lock errors
+    # when img_path and output_path point to the same file on Windows.
+    _save_as_png(resized, output_path)
 
 
 # ============================================
@@ -386,6 +385,7 @@ class MobiConverter:
         output_dir: Path,
         manga_name: str,
         author: str,
+        resize_to_kindle: bool = True,
     ) -> List[str]:
         """Convert every existing volume folder and return the generated files."""
         volumes = sorted(
@@ -405,7 +405,9 @@ class MobiConverter:
 
         generated: List[str] = []
         for volume in volumes:
-            mobi_path = self._process_volume(volume, output_dir, manga_name, author)
+            mobi_path = self._process_volume(
+                volume, output_dir, manga_name, author, resize_to_kindle
+            )
             if mobi_path:
                 generated.append(mobi_path)
 
@@ -418,7 +420,12 @@ class MobiConverter:
         return generated
 
     def _process_volume(
-        self, volume_path: Path, output_dir: Path, manga_name: str, author: str
+        self,
+        volume_path: Path,
+        output_dir: Path,
+        manga_name: str,
+        author: str,
+        resize_to_kindle: bool,
     ) -> Optional[str]:
         volume_name = volume_path.name
         title = build_title(manga_name, volume_name)
@@ -462,9 +469,9 @@ class MobiConverter:
                 else:
                     copy_image_as_png(img_path, output_path)
 
-                # Resize is intentionally disabled for now; it will be tested
-                # separately before being enabled again.
-                # resize_to_kindle_dimensions(output_path, output_path)
+                # Resize to the closest 3:4 resolution when requested.
+                if resize_to_kindle:
+                    resize_to_kindle_dimensions(output_path, output_path)
 
                 xhtml_path = create_xhtml_page(
                     epub_dir, page_num, f"image_{page_num}.png", is_cover

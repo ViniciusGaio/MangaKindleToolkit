@@ -24,6 +24,8 @@ as the entry point.
      organization only. No conversion is attempted.
    - If dependencies are available, confirm the **manga name** (defaults to the
      selected folder name) and enter the **author name**.
+   - Then choose whether to adjust images to **3:4 (Kindle standard)**. This
+     improves Kindle display but increases processing time.
 6. **Confirm processing.**
 7. **Organizer runs**, creating/updating the `Volume X` folders.
 8. **If MOBI generation was enabled and dependencies are available**, the
@@ -88,6 +90,7 @@ Manga Directory/
 - Authors metadata: the author entered during the flow
 - The first image of each volume is used as the cover
 - Horizontal images are rotated 90 degrees counter-clockwise
+- Optional 3:4 aspect-ratio adjustment (increases processing time)
 - Accents are normalized and Windows-invalid filename characters are replaced
   with `-`
 
@@ -103,8 +106,8 @@ conversion. The organizer still runs normally.
 
 ## Notes
 
-- **Image resize is intentionally disabled.** The 3:4 resize code was ported
-  from the original converter but is left commented out for testing.
+- The 3:4 aspect-ratio adjustment is optional and chosen per run. When
+  disabled, images keep their original proportions.
 - The converter only processes the `Volume X` folders created/configured in the
   current run. It does not try to convert leftover `Chapter X` folders when copy
   mode is used.
