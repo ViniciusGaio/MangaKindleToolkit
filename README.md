@@ -5,9 +5,6 @@ converts those volumes into MOBI files for Kindle.
 
 This project combines the two original projects without modifying them:
 
-- `ProjectClone/` - core organizer (kept as reference)
-- `projectConverter/` - auxiliary MOBI converter (kept as reference)
-
 The new implementation lives in `manga_toolkit/`, with `MangaKindleToolkit.py`
 as the entry point.
 
@@ -38,8 +35,7 @@ as the entry point.
 - [Pillow](https://pypi.org/project/Pillow/) - required only for MOBI generation
   (`pip install pillow`)
 - [Calibre](https://calibre-ebook.com/) - required only for MOBI generation.
-  The converter expects `ebook-convert` at:
-  `C:\Program Files\Calibre2\ebook-convert.exe`
+  The converter expects `ebook-convert`.
 
 The organizer itself uses only the Python standard library.
 
@@ -99,7 +95,7 @@ Manga Directory/
 Before conversion starts, the tool performs a small check:
 
 - Pillow must be importable.
-- `C:\Program Files\Calibre2\ebook-convert.exe` must exist.
+- `ebook-convert.exe` must exist.
 
 If either one is missing, the tool prints exactly what is missing and skips
 conversion. The organizer still runs normally.
