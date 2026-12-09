@@ -161,6 +161,7 @@ class OrganizerConfig:
     last_chapter_num: float
     volume_ranges: Dict[int, Optional[Tuple[float, float]]] = field(default_factory=dict)
     should_move: bool = False
+    single_volume: bool = False
 
     @property
     def processed_volume_numbers(self) -> List[int]:
@@ -170,6 +171,16 @@ class OrganizerConfig:
             for volume in sorted(self.volume_ranges)
             if self.volume_ranges[volume] is not None
         ]
+
+    def volume_folder_name(self, volume: int) -> str:
+        """Folder name for a volume.
+
+        In single volume mode there is no volume number, so the folder is just
+        ``Volume``. Otherwise it is ``Volume X``.
+        """
+        if self.single_volume:
+            return "Volume"
+        return f"Volume {volume}"
 
 
 # ---------------------------------------------------------------------------
@@ -217,7 +228,10 @@ class MangaOrganizer:
         # ------------------------------------------------------------------
         # Volume range
         # ------------------------------------------------------------------
-        volumes_input = read_input("Enter number of volumes, or volume range (e.g., 3 or 2 7)")
+        volumes_input = read_input(
+            "Enter number of volumes, or volume range (e.g., 3 or 2 7). "
+            "Use 0 for a single volume"
+        )
         volumes_input = volumes_input.strip()
 
         if volumes_input.lower() == "/reset":
@@ -228,41 +242,90 @@ class MangaOrganizer:
             raise RestartProcess()
 
         parts = re.split(r"\s+", volumes_input)
+        single_volume = False
+        ask_start_chapter = False
+
         if len(parts) == 1:
-            first_volume = 1
             try:
-                total_volumes = ps_to_int(parts[0])
+                requested_volumes = ps_to_int(parts[0])
             except (ValueError, OverflowError):
                 fail("Invalid format. Enter a valid number.")
+
+            if requested_volumes < 0:
+                fail(
+                    "Number of volumes cannot be negative. "
+                    "Use 0 for a single volume."
+                )
+
+            if requested_volumes == 0:
+                # A single volume has no volume number: the MOBI title and
+                # filename are just the manga name.
+                single_volume = True
+                ask_start_chapter = True
+                first_volume = 1
+                total_volumes = 1
+                print_color(
+                    "Single volume mode: no volume number will be added to the "
+                    "MOBI title.",
+                    "green",
+                )
+            else:
+                first_volume = 1
+                total_volumes = requested_volumes
         elif len(parts) == 2:
             try:
                 first_volume = ps_to_int(parts[0])
                 total_volumes = ps_to_int(parts[1])
             except (ValueError, OverflowError):
                 fail("Invalid format. Enter valid numbers (e.g., 4 8)")
+
+            if first_volume < 1 or total_volumes < 1:
+                fail(
+                    "Volume numbers must be at least 1. "
+                    "Use 0 alone for a single volume."
+                )
+
             if first_volume > total_volumes:
                 fail("First volume must be less than or equal to last volume.")
+
+            if first_volume == total_volumes:
+                # Repeated number (e.g., "9 9") means only that volume is
+                # generated, asking for its start and end chapter.
+                ask_start_chapter = True
+                print_color(
+                    f"Single volume mode: only Volume {fmt_num(first_volume)} "
+                    "will be generated.",
+                    "green",
+                )
         else:
             fail(
                 "Invalid format. Enter one number e.g., 18 or two numbers "
                 "separated by space (e.g., 4 8)"
             )
 
-        print_color(
-            f"Working with volumes {fmt_num(first_volume)} to {fmt_num(total_volumes)}",
-            "green",
-        )
+        if single_volume:
+            print_color("Working with a single volume.", "green")
+        else:
+            print_color(
+                f"Working with volumes {fmt_num(first_volume)} to {fmt_num(total_volumes)}",
+                "green",
+            )
 
         # ------------------------------------------------------------------
-        # Starting chapter (only needed when the first volume is not 1)
+        # Starting chapter (needed when the first volume is not 1 or when
+        # configuring a single volume)
         # ------------------------------------------------------------------
         first_start_chapter = 1.0
-        if first_volume == 1:
+        use_all_chapters = False
+        if first_volume == 1 and not ask_start_chapter:
             first_start_chapter = 1.0
         else:
-            start_chapter_input = read_input(
-                f"Enter the starting chapter number for Volume {fmt_num(first_volume)}"
+            start_chapter_prompt = (
+                "Enter the starting chapter number (press Enter for all available chapters)"
+                if single_volume
+                else f"Enter the starting chapter number for Volume {fmt_num(first_volume)}"
             )
+            start_chapter_input = read_input(start_chapter_prompt)
             start_chapter_input = start_chapter_input.strip()
 
             if start_chapter_input.lower() == "/reset":
@@ -279,6 +342,10 @@ class MangaOrganizer:
                         fail("Starting chapter must be at least 1.")
                 except (ValueError, OverflowError):
                     fail("Invalid format. Enter a valid chapter number (e.g., 5 or 129.5).")
+            elif single_volume:
+                # Empty start in single volume mode means: use every available
+                # chapter, from the first to the last one found.
+                use_all_chapters = True
 
         # ------------------------------------------------------------------
         # Collect chapter folders
@@ -312,6 +379,19 @@ class MangaOrganizer:
             if last_match:
                 last_chapter_num = float(last_match.group(0))
 
+        first_available_chapter = 1.0
+        if chapter_folders:
+            first_num = chapter_number(os.path.basename(chapter_folders[0]))
+            if first_num is not None:
+                first_available_chapter = first_num
+
+        if use_all_chapters:
+            print_color(
+                f"Using all available chapters: Cap {fmt_num(first_available_chapter)} "
+                f"to Cap {fmt_num(last_chapter_num)}.",
+                "green",
+            )
+
         # ------------------------------------------------------------------
         # End chapter for each volume
         # ------------------------------------------------------------------
@@ -335,10 +415,30 @@ class MangaOrganizer:
                 continue
 
             while True:
+                if use_all_chapters:
+                    volume_ranges[current_vol] = (
+                        first_available_chapter,
+                        last_chapter_num,
+                    )
+                    print_color(
+                        f"   Chapter range: Cap {fmt_num(first_available_chapter)} "
+                        f"to Cap {fmt_num(last_chapter_num)}",
+                        "cyan",
+                    )
+                    prev_end_chapter = last_chapter_num
+                    use_all_chapters = False
+                    current_vol += 1
+                    break
+
                 expected_end_display = f"Cap {fmt_num(start_chapter)} - Cap ?"
 
+                if single_volume:
+                    volume_prompt = "Single volume"
+                else:
+                    volume_prompt = f"Volume {fmt_num(current_vol)}"
+
                 end_input = read_input(
-                    f"Volume {fmt_num(current_vol)} - Enter the END chapter number "
+                    f"{volume_prompt} - Enter the END chapter number "
                     f"({expected_end_display})"
                 )
                 end_input = end_input.strip()
@@ -379,18 +479,13 @@ class MangaOrganizer:
                 valid = False
                 try:
                     end_ch = ps_to_double(end_input)
-                    if current_vol == first_volume and first_volume == 1:
-                        if end_ch >= 1:
-                            valid = True
-                        else:
-                            write_error("End chapter must be at least 1 for the first volume.")
-                    elif current_vol == first_volume:
-                        if end_ch >= first_start_chapter:
+                    if current_vol == first_volume:
+                        if end_ch >= start_chapter:
                             valid = True
                         else:
                             write_error(
-                                f"End chapter must be at least {fmt_num(first_start_chapter)} "
-                                "for the first volume in range."
+                                f"End chapter must be at least {fmt_num(start_chapter)} "
+                                "(start of this volume)."
                             )
                     else:
                         if end_ch > prev_end_chapter:
@@ -449,15 +544,16 @@ class MangaOrganizer:
 
         for vol in sorted(volume_ranges):
             volume_range = volume_ranges[vol]
+            volume_display = "Single" if single_volume else fmt_num(vol)
             if volume_range is not None:
                 print_color(
-                    f"{fmt_num(vol):<10} {fmt_num(volume_range[0]):<15} "
+                    f"{volume_display:<10} {fmt_num(volume_range[0]):<15} "
                     f"{fmt_num(volume_range[1]):<15}",
                     "green",
                 )
             else:
                 print_color(
-                    f"{fmt_num(vol):<10} {'Skipped':<15} {'Skipped':<15}",
+                    f"{volume_display:<10} {'Skipped':<15} {'Skipped':<15}",
                     "darkgray",
                 )
 
@@ -473,6 +569,7 @@ class MangaOrganizer:
             chapter_folders=chapter_folders,
             last_chapter_num=last_chapter_num,
             volume_ranges=volume_ranges,
+            single_volume=single_volume,
         )
 
     def ask_delete_mode(self, config: OrganizerConfig) -> bool:
@@ -510,7 +607,9 @@ class MangaOrganizer:
         # Create all volume folders upfront.
         for vol, volume_range in config.volume_ranges.items():
             if volume_range is not None:
-                volume_dir = os.path.join(config.root_folder, f"Volume {vol}")
+                volume_dir = os.path.join(
+                    config.root_folder, config.volume_folder_name(vol)
+                )
                 if not os.path.exists(volume_dir):
                     try:
                         os.makedirs(volume_dir)
@@ -523,9 +622,14 @@ class MangaOrganizer:
                 continue
 
             start_chapter, end_chapter = volume_range
-            volume_dir = os.path.join(config.root_folder, f"Volume {vol}")
+            volume_dir = os.path.join(
+                config.root_folder, config.volume_folder_name(vol)
+            )
+            volume_label = (
+                "Single volume" if config.single_volume else f"Volume {fmt_num(vol)}"
+            )
             print_color(
-                f"Processing Volume {fmt_num(vol)} "
+                f"Processing {volume_label} "
                 f"(chapters {fmt_num(start_chapter)} to {fmt_num(end_chapter)})",
                 "cyan",
             )
@@ -542,7 +646,7 @@ class MangaOrganizer:
                     )
 
             print_color(
-                f"  -> Volume {fmt_num(vol)} complete "
+                f"  -> {volume_label} complete "
                 f"({image_counter - 1} image(s))",
                 "green",
             )
@@ -579,7 +683,7 @@ class MangaOrganizer:
         print_color("=== Organization Complete ===", "cyan")
         print_color(f"Volume folders created/updated in: {config.root_folder}", "green")
         print_color(
-            "Each 'Volume X' folder now contains all images directly "
+            "Each volume folder (e.g., 'Volume X') now contains all images directly "
             "(no subchapter folders).",
             "yellow",
         )
@@ -589,6 +693,8 @@ class MangaOrganizer:
         print_color("=== Manga Volume Organizer - Commands ===", "cyan")
         say()
         say("Volume Config: Enter number of volumes, or range (e.g., 3 or 4 8)")
+        say("Single Volume: Enter 0 (no volume number in the MOBI title)")
+        say("One Volume Only: Enter the same number twice (e.g., 9 9)")
         say("Volume Range: For range input, you'll be asked for starting chapter")
         say()
         say("/reset          - Restart the entire process")

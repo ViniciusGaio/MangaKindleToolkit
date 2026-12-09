@@ -15,6 +15,15 @@ as the entry point.
 
 1. **Select the manga root folder.**
 2. **Configure volumes and chapters** (same rules as the original organizer).
+   - Enter a number to work with volumes `1` to `N`.
+   - Enter two numbers to work with a range (e.g., `4 8`).
+   - Enter `0` for a **single volume**: no `Vol X` suffix is added to the
+     MOBI title/filename and the volume folder is named just `Volume`.
+     - Enter the start and end chapters to choose a range.
+     - Press **Enter** at the starting chapter prompt to use **all available
+       chapters** (from the first to the last one found).
+   - Enter the same number twice (e.g., `9 9`) to generate **only that
+     volume**, asking for its start and end chapters.
 3. **Review the configuration summary.**
 4. **Choose delete or copy mode** for the original chapter folders.
 5. **Choose whether to generate MOBI files.**
@@ -83,10 +92,25 @@ Manga Directory/
     Manga Name Vol 2.mobi
 ```
 
+In single volume mode (`0`), the folder is named `Volume` and the generated
+file has no volume suffix:
+
+```
+Manga Directory/
+  Volume/
+    001.png
+    002.png
+  Mobi Files/
+    Manga Name.mobi
+```
+
 ## Output naming and metadata
 
 - Output file: `<manga name> Vol X.mobi`
-- Title metadata: `<manga name> Vol X`
+- Single volume mode (`0`): output file is `<manga name>.mobi`, with no
+  `Vol X` suffix, and the volume folder is named just `Volume`.
+- Title metadata: `<manga name> Vol X` (or just `<manga name>` in single
+  volume mode)
 - Authors metadata: the author entered during the flow
 - The first image of each volume is used as the cover
 - Horizontal images are rotated 90 degrees counter-clockwise

@@ -80,8 +80,16 @@ def extract_volume_number(volume_name: str) -> str:
     return match.group(1) if match else volume_name
 
 
-def build_title(manga_name: str, volume_name: str) -> str:
-    """Build the title used in metadata and in the output filename."""
+def build_title(
+    manga_name: str, volume_name: str, include_volume: bool = True
+) -> str:
+    """Build the title used in metadata and in the output filename.
+
+    When ``include_volume`` is False (single volume configuration), only the
+    manga name is used, so no "Vol X" suffix is added.
+    """
+    if not include_volume:
+        return manga_name
     return f"{manga_name} Vol {extract_volume_number(volume_name)}"
 
 
@@ -386,6 +394,7 @@ class MobiConverter:
         manga_name: str,
         author: str,
         resize_to_kindle: bool = True,
+        single_volume: bool = False,
     ) -> List[str]:
         """Convert every existing volume folder and return the generated files."""
         volumes = sorted(
@@ -398,6 +407,7 @@ class MobiConverter:
             return []
 
         output_dir.mkdir(parents=True, exist_ok=True)
+        include_volume = not (single_volume and len(volumes) == 1)
 
         say()
         print_color("=== MOBI Generation ===", "cyan")
@@ -406,7 +416,12 @@ class MobiConverter:
         generated: List[str] = []
         for volume in volumes:
             mobi_path = self._process_volume(
-                volume, output_dir, manga_name, author, resize_to_kindle
+                volume,
+                output_dir,
+                manga_name,
+                author,
+                resize_to_kindle,
+                include_volume,
             )
             if mobi_path:
                 generated.append(mobi_path)
@@ -426,9 +441,10 @@ class MobiConverter:
         manga_name: str,
         author: str,
         resize_to_kindle: bool,
+        include_volume: bool = True,
     ) -> Optional[str]:
         volume_name = volume_path.name
-        title = build_title(manga_name, volume_name)
+        title = build_title(manga_name, volume_name, include_volume)
 
         images = [
             file

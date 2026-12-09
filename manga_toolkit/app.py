@@ -163,7 +163,9 @@ def _run_conversion(config: OrganizerConfig, settings: ConversionSettings) -> No
         return
 
     root = Path(config.root_folder)
-    volume_paths = [root / f"Volume {volume}" for volume in volume_numbers]
+    volume_paths = [
+        root / config.volume_folder_name(volume) for volume in volume_numbers
+    ]
     output_dir = root / OUTPUT_FOLDER_NAME
 
     converter = MobiConverter()
@@ -173,6 +175,7 @@ def _run_conversion(config: OrganizerConfig, settings: ConversionSettings) -> No
         manga_name=settings.manga_name,
         author=settings.author,
         resize_to_kindle=settings.resize_to_kindle,
+        single_volume=config.single_volume,
     )
 
 
