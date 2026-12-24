@@ -32,27 +32,45 @@ from .console import (
 # ---------------------------------------------------------------------------
 CHAPTER_NUMBER_RE = re.compile(r"\d+(?:\.\d+)?")
 CONTAINS_DIGIT_RE = re.compile(r"\d")
-IMAGE_EXTENSION_RE = re.compile(r"^\.(png|jpe?g|webp|gif)$", re.IGNORECASE)
+IMAGE_EXTENSION_RE = re.compile(r"^\.(png|jpe?g|webp|gif|bmp)$", re.IGNORECASE)
 DRIVE_ROOT_RE = re.compile(r"[A-Za-z]:")
+VOLUME_FOLDER_RE = re.compile(r"^Volume(?:\s+(\d+))?$", re.IGNORECASE)
+VOLUME_RANGE_RE = re.compile(r"^(\d+)-(\d+)$")
+MAX_VOLUME_RANGE_SPAN = 10000
 
 
 # ---------------------------------------------------------------------------
 # Value conversion helpers
 # ---------------------------------------------------------------------------
 def ps_to_double(text: str) -> float:
-    """Mimic PowerShell's [double] cast of a string (invariant culture)."""
-    if text.strip() == "":
+    """Parse a chapter number, accepting both dot and comma decimals.
+
+    ``129.5``, ``129,5`` and ``1,000.5`` are all accepted. When both
+    separators are present, the comma is treated as a thousands separator.
+    """
+    text = text.strip()
+    if text == "":
         return 0.0
-    return float(text.replace(",", ""))
+    if "," in text and "." in text:
+        text = text.replace(",", "")
+    else:
+        text = text.replace(",", ".")
+    return float(text)
 
 
 def ps_to_int(text: str) -> int:
-    """Mimic PowerShell's [int] cast (round half to even)."""
-    value = ps_to_double(text)
-    rounded = round(value)
-    if not (-2147483648 <= rounded <= 2147483647):
+    """Parse a strict integer (used for volume numbers).
+
+    Rejects empty values, decimals and thousand separators instead of
+    silently rounding them.
+    """
+    text = text.strip()
+    if not re.fullmatch(r"[+-]?\d+", text):
+        raise ValueError("not an integer")
+    value = int(text)
+    if not (-2147483648 <= value <= 2147483647):
         raise ValueError("value out of Int32 range")
-    return int(rounded)
+    return value
 
 
 def fmt_num(value: float | int) -> str:
@@ -77,6 +95,108 @@ def chapter_sort_key(folder_path: str) -> float:
     return number if number is not None else 0.0
 
 
+def scan_volume_folders(
+    root_folder: str, warnings: Optional[List[str]] = None
+) -> Dict[int, str]:
+    """Return the existing Volume folders as ``{number: path}``.
+
+    Only folders named ``Volume`` (stored under key ``0``) or ``Volume X``
+    are considered, matching the folders created by the organizer. When two
+    folders map to the same number (e.g. ``Volume 7`` and ``Volume 007`` or
+    ``Volume`` and ``Volume 0``), the exact name is preferred and a warning
+    is appended to ``warnings`` when provided.
+    """
+    candidates: Dict[int, List[Tuple[str, str]]] = {}
+    try:
+        with os.scandir(root_folder) as entries:
+            for entry in sorted(entries, key=lambda item: item.name.lower()):
+                try:
+                    if not entry.is_dir():
+                        continue
+                except OSError:
+                    continue
+
+                match = VOLUME_FOLDER_RE.match(entry.name)
+                if not match:
+                    continue
+
+                number = int(match.group(1)) if match.group(1) else 0
+                candidates.setdefault(number, []).append((entry.name, entry.path))
+    except OSError:
+        return {}
+
+    volumes: Dict[int, str] = {}
+    for number in sorted(candidates):
+        options = candidates[number]
+        exact = "Volume" if number == 0 else f"Volume {number}"
+        preferred = next(
+            (path for name, path in options if name.lower() == exact.lower()),
+            options[0][1],
+        )
+        volumes[number] = preferred
+
+        if len(options) > 1 and warnings is not None:
+            ignored = [
+                name for name, path in options if path != preferred
+            ]
+            warnings.append(
+                f"Ambiguous volume folders for number {number}: using "
+                f"'{os.path.basename(preferred)}'; ignoring {', '.join(ignored)}."
+            )
+
+    return volumes
+
+
+def parse_volume_selection(text: str) -> Tuple[List[int], List[str]]:
+    """Parse a volume selection like ``1 3 5`` or ``1-5``.
+
+    Returns the sorted volume numbers and a list of validation errors.
+    ``Volume`` (or ``0``) refers to the bare ``Volume`` folder, and tokens
+    like ``Volume 3`` are accepted as volume 3.
+    """
+    normalized = re.sub(r"\s*-\s*", "-", text.strip())
+    normalized = re.sub(
+        r"(?i)\bvolume\s+(\d+)\b", r"\1", normalized
+    )
+    tokens = [token for token in re.split(r"[\s,]+", normalized) if token]
+
+    numbers: set[int] = set()
+    errors: List[str] = []
+
+    if not tokens:
+        errors.append("Enter at least one volume number (or press Enter for all).")
+        return [], errors
+
+    for token in tokens:
+        if token.lower() == "volume":
+            numbers.add(0)
+            continue
+
+        range_match = VOLUME_RANGE_RE.match(token)
+        if range_match:
+            start = int(range_match.group(1))
+            end = int(range_match.group(2))
+            if start > end:
+                errors.append(
+                    f"Invalid range '{token}': start must be less than or equal to end."
+                )
+            elif end - start > MAX_VOLUME_RANGE_SPAN:
+                errors.append(
+                    f"Range '{token}' is too large (maximum {MAX_VOLUME_RANGE_SPAN} volumes)."
+                )
+            else:
+                numbers.update(range(start, end + 1))
+            continue
+
+        if token.isdigit():
+            numbers.add(int(token))
+            continue
+
+        errors.append(f"Invalid volume '{token}'.")
+
+    return sorted(numbers), errors
+
+
 def image_sort_key(base_name: str) -> int:
     """Sort key used by the original script: all digits of the base name."""
     digits = re.sub(r"[^\d]", "", base_name)
@@ -94,42 +214,90 @@ def _remove_readonly(func, path, _exc_info) -> None:
     func(path)
 
 
+def _files_identical(path_a: str, path_b: str) -> bool:
+    """Return True when two files have the same size and bytes."""
+    try:
+        if os.path.getsize(path_a) != os.path.getsize(path_b):
+            return False
+        with open(path_a, "rb") as file_a, open(path_b, "rb") as file_b:
+            while True:
+                chunk_a = file_a.read(1024 * 1024)
+                chunk_b = file_b.read(1024 * 1024)
+                if chunk_a != chunk_b:
+                    return False
+                if not chunk_a:
+                    return True
+    except OSError:
+        return False
+
+
+@dataclass
+class ChapterMigration:
+    """Result of migrating one chapter folder into a volume."""
+
+    next_image_number: int
+    complete: bool
+    leftovers: List[str]
+
+
 def process_chapter_images(
     chapter_folder: str,
     volume_folder: str,
     start_image_number: int,
     move_mode: bool,
-) -> int:
-    """Copy or move every image from a chapter folder into its volume folder."""
+) -> ChapterMigration:
+    """Copy or move every image (including nested ones) into the volume folder.
+
+    The migration is only considered complete when no files remain in the
+    chapter folder after a move. Destination collisions with identical files
+    are safe to remove in move mode; collisions with different content keep the
+    source file so no data is lost.
+    """
     chapter_name = os.path.basename(chapter_folder)
 
-    files: List[Tuple[str, str, str]] = []
+    files: List[Tuple[str, str, str, str]] = []
     try:
-        with os.scandir(chapter_folder) as entries:
-            for entry in entries:
-                try:
-                    if not entry.is_file():
-                        continue
-                except OSError:
+        for current_root, _dirs, filenames in os.walk(chapter_folder):
+            for filename in filenames:
+                base_name, extension = os.path.splitext(filename)
+                if not IMAGE_EXTENSION_RE.match(extension):
                     continue
-                base_name, extension = os.path.splitext(entry.name)
-                if IMAGE_EXTENSION_RE.match(extension):
-                    files.append((entry.path, base_name, extension))
+                source = os.path.join(current_root, filename)
+                relative = os.path.relpath(source, chapter_folder)
+                files.append((source, base_name, extension, relative))
     except OSError:
         files = []
 
-    files.sort(key=lambda item: image_sort_key(item[1]))
+    files.sort(key=lambda item: (image_sort_key(item[1]), item[3].lower()))
 
     if not files:
         write_warning(f"No image files found in folder {chapter_name}. Skipping.")
-        return start_image_number
 
     counter = start_image_number
-    for source, _base_name, extension in files:
+    leftovers: List[str] = []
+
+    for source, _base_name, extension, relative in files:
         new_name = f"{counter:03d}{extension}"
         destination = os.path.join(volume_folder, new_name)
+
         if os.path.exists(destination):
-            write_warning(f"File already exists at destination: {new_name}. Skipping.")
+            if _files_identical(source, destination):
+                if move_mode:
+                    try:
+                        os.remove(source)
+                    except OSError as exc:
+                        write_warning(
+                            f"Cannot remove duplicate source file '{relative}': {exc}"
+                        )
+                        leftovers.append(relative)
+                counter += 1
+                continue
+
+            write_warning(
+                f"File already exists with different content at destination: "
+                f"{new_name}. Keeping source file '{relative}'."
+            )
+            leftovers.append(relative)
             counter += 1
             continue
 
@@ -140,10 +308,32 @@ def process_chapter_images(
                 shutil.copy2(source, destination)
         except OSError as exc:
             action = "move" if move_mode else "copy"
-            fail(f"Cannot {action} file '{source}' to '{destination}': {exc}")
+            write_warning(
+                f"Cannot {action} file '{source}' to '{destination}': {exc}. "
+                "Keeping source file."
+            )
+            leftovers.append(relative)
         counter += 1
 
-    return counter
+    complete = True
+    if move_mode:
+        remaining: List[str] = []
+        for current_root, _dirs, filenames in os.walk(chapter_folder):
+            for filename in filenames:
+                remaining.append(
+                    os.path.relpath(
+                        os.path.join(current_root, filename), chapter_folder
+                    )
+                )
+        if remaining:
+            complete = False
+            leftovers.extend(remaining)
+
+    return ChapterMigration(
+        next_image_number=counter,
+        complete=complete,
+        leftovers=sorted(set(leftovers)),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -183,6 +373,15 @@ class OrganizerConfig:
         return f"Volume {volume}"
 
 
+class ConvertOnlyRequest(Exception):
+    """Signals that the user requested direct conversion with ``/convert``."""
+
+    def __init__(self, root_folder: str, volume_paths: List[str]) -> None:
+        super().__init__("Direct MOBI conversion requested")
+        self.root_folder = root_folder
+        self.volume_paths = volume_paths
+
+
 # ---------------------------------------------------------------------------
 # Organizer
 # ---------------------------------------------------------------------------
@@ -200,6 +399,7 @@ class MangaOrganizer:
         say("  /help    - Show this help message")
         say("  /reset   - Restart the entire process")
         say("  /reset-cap - Go back to previous volume")
+        say("  /convert - Convert existing Volume folders directly (volume prompt only)")
         say()
 
         root_folder = read_input(
@@ -230,7 +430,7 @@ class MangaOrganizer:
         # ------------------------------------------------------------------
         volumes_input = read_input(
             "Enter number of volumes, or volume range (e.g., 3 or 2 7). "
-            "Use 0 for a single volume"
+            "Use 0 for a single volume, or /convert to convert existing volumes"
         )
         volumes_input = volumes_input.strip()
 
@@ -240,6 +440,10 @@ class MangaOrganizer:
         if volumes_input.lower() == "/help":
             self.show_help()
             raise RestartProcess()
+
+        if volumes_input.lower() == "/convert":
+            volume_paths = self.ask_convert_volumes(root_folder)
+            raise ConvertOnlyRequest(root_folder, volume_paths)
 
         parts = re.split(r"\s+", volumes_input)
         single_volume = False
@@ -323,7 +527,10 @@ class MangaOrganizer:
             start_chapter_prompt = (
                 "Enter the starting chapter number (press Enter for all available chapters)"
                 if single_volume
-                else f"Enter the starting chapter number for Volume {fmt_num(first_volume)}"
+                else (
+                    f"Enter the starting chapter number for Volume "
+                    f"{fmt_num(first_volume)} (default: 1)"
+                )
             )
             start_chapter_input = read_input(start_chapter_prompt)
             start_chapter_input = start_chapter_input.strip()
@@ -338,8 +545,8 @@ class MangaOrganizer:
             if start_chapter_input != "":
                 try:
                     first_start_chapter = ps_to_double(start_chapter_input)
-                    if first_start_chapter < 1:
-                        fail("Starting chapter must be at least 1.")
+                    if first_start_chapter < 0:
+                        fail("Starting chapter cannot be negative.")
                 except (ValueError, OverflowError):
                     fail("Invalid format. Enter a valid chapter number (e.g., 5 or 129.5).")
             elif single_volume:
@@ -355,7 +562,11 @@ class MangaOrganizer:
             with os.scandir(root_folder) as entries:
                 for entry in entries:
                     try:
-                        if entry.is_dir() and CONTAINS_DIGIT_RE.search(entry.name):
+                        if (
+                            entry.is_dir()
+                            and CONTAINS_DIGIT_RE.search(entry.name)
+                            and not VOLUME_FOLDER_RE.match(entry.name)
+                        ):
                             chapter_folders.append(os.path.join(root_folder, entry.name))
                     except OSError:
                         continue
@@ -385,6 +596,15 @@ class MangaOrganizer:
             if first_num is not None:
                 first_available_chapter = first_num
 
+        # Volume 1 normally starts at chapter 1, but if the collection has a
+        # chapter 0 (prologue) it must be included automatically.
+        if (
+            first_volume == 1
+            and not ask_start_chapter
+            and first_available_chapter < 1
+        ):
+            first_start_chapter = first_available_chapter
+
         if use_all_chapters:
             print_color(
                 f"Using all available chapters: Cap {fmt_num(first_available_chapter)} "
@@ -403,7 +623,7 @@ class MangaOrganizer:
             if current_vol == first_volume:
                 start_chapter = first_start_chapter
             else:
-                start_chapter = int(math.ceil(prev_end_chapter)) + 1
+                start_chapter = int(math.floor(prev_end_chapter)) + 1
 
             if start_chapter > last_chapter_num and last_chapter_num > 0:
                 print_color(
@@ -472,7 +692,7 @@ class MangaOrganizer:
                     if current_vol == first_volume:
                         start_chapter = first_start_chapter
                     else:
-                        start_chapter = int(math.ceil(prev_end_chapter)) + 1
+                        start_chapter = int(math.floor(prev_end_chapter)) + 1
                     expected_end_display = f"Cap {fmt_num(start_chapter)} - Cap ?"
                     continue
 
@@ -572,6 +792,64 @@ class MangaOrganizer:
             single_volume=single_volume,
         )
 
+    def ask_convert_volumes(self, root_folder: str) -> List[str]:
+        """Ask which existing Volume folders should be converted.
+
+        Used by the ``/convert`` command. Pressing Enter selects every volume.
+        Missing volumes are reported and the user is asked again.
+        """
+        scan_warnings: List[str] = []
+        available = scan_volume_folders(root_folder, scan_warnings)
+        for warning in scan_warnings:
+            write_warning(warning)
+
+        if not available:
+            write_warning(
+                "No Volume folders found in root. Expected folders like "
+                "'Volume', 'Volume 1', 'Volume 2'."
+            )
+            request_restart()
+            raise AssertionError("unreachable")
+
+        say()
+        print_color("=== Direct MOBI Conversion ===", "cyan")
+        say("Available Volume folders:")
+        for number, path in available.items():
+            label = "Volume" if number == 0 else f"Volume {number}"
+            say(f"  [{number}] {label}")
+
+        say()
+        while True:
+            selection = read_input(
+                "Volumes to convert (e.g., 1 3 5 or 1-5; 0 = Volume; "
+                "press Enter for all)"
+            ).strip()
+
+            if selection.lower() == "/reset":
+                request_restart()
+
+            if selection == "":
+                return [available[number] for number in available]
+
+            numbers, errors = parse_volume_selection(selection)
+            for error in errors:
+                write_warning(error)
+            if errors:
+                continue
+
+            missing = [number for number in numbers if number not in available]
+            if missing:
+                labels = ", ".join(
+                    "Volume" if number == 0 else f"Volume {number}"
+                    for number in missing
+                )
+                write_warning(
+                    f"Volume(s) not found: {labels}. Please enter the volumes again."
+                )
+                continue
+
+            return [available[number] for number in numbers]
+
     def ask_delete_mode(self, config: OrganizerConfig) -> bool:
         """Ask whether processed chapter folders should be removed."""
         delete_mode = read_input("Delete old chapter folders after organization? (Y/N)")
@@ -605,16 +883,28 @@ class MangaOrganizer:
     def process(self, config: OrganizerConfig) -> None:
         """Create the volume folders and move/copy every configured chapter."""
         # Create all volume folders upfront.
+        volume_dir_paths: set[str] = set()
         for vol, volume_range in config.volume_ranges.items():
             if volume_range is not None:
                 volume_dir = os.path.join(
                     config.root_folder, config.volume_folder_name(vol)
                 )
+                volume_dir_paths.add(
+                    os.path.normcase(os.path.abspath(volume_dir))
+                )
+                if os.path.exists(volume_dir) and not os.path.isdir(volume_dir):
+                    fail(
+                        f"Cannot use '{volume_dir}' as a volume folder: a file "
+                        "with that name already exists. Rename or remove it and "
+                        "run again."
+                    )
                 if not os.path.exists(volume_dir):
                     try:
                         os.makedirs(volume_dir)
                     except OSError as exc:
                         fail(f"Cannot create directory '{volume_dir}': {exc}")
+
+        migrations: Dict[str, ChapterMigration] = {}
 
         # Process each volume and its chapters.
         for vol, volume_range in config.volume_ranges.items():
@@ -640,10 +930,24 @@ class MangaOrganizer:
                 if chapter_num is None:
                     continue
 
-                if start_chapter <= chapter_num <= end_chapter:
-                    image_counter = process_chapter_images(
-                        cap, volume_dir, image_counter, config.should_move
+                if not (start_chapter <= chapter_num <= end_chapter):
+                    continue
+
+                cap_key = os.path.normcase(os.path.abspath(cap))
+                if cap_key in volume_dir_paths:
+                    write_warning(
+                        f"Skipping '{os.path.basename(cap)}': it is a volume "
+                        "folder, not a chapter folder."
                     )
+                    continue
+                if cap_key in migrations:
+                    continue
+
+                migration = process_chapter_images(
+                    cap, volume_dir, image_counter, config.should_move
+                )
+                migrations[cap_key] = migration
+                image_counter = migration.next_image_number
 
             print_color(
                 f"  -> {volume_label} complete "
@@ -651,29 +955,32 @@ class MangaOrganizer:
                 "green",
             )
 
-        # Optionally delete only the chapter folders that were processed.
+        # Optionally delete only chapter folders whose contents were fully
+        # migrated. Any leftover file keeps the whole chapter folder intact.
         if config.should_move:
-            processed_chapters: List[str] = []
-            seen_chapters: set[str] = set()
-            for vol, volume_range in config.volume_ranges.items():
-                if volume_range is None:
+            removed = 0
+            for cap in config.chapter_folders:
+                cap_key = os.path.normcase(os.path.abspath(cap))
+                if cap_key in volume_dir_paths:
                     continue
-                start_chapter, end_chapter = volume_range
-                for cap in config.chapter_folders:
-                    chapter_num = chapter_number(os.path.basename(cap))
-                    if chapter_num is not None:
-                        if start_chapter <= chapter_num <= end_chapter:
-                            if cap not in seen_chapters:
-                                seen_chapters.add(cap)
-                                processed_chapters.append(cap)
+                migration = migrations.get(cap_key)
+                if migration is None:
+                    continue
+                if not migration.complete:
+                    leftovers = ", ".join(migration.leftovers) or "unknown files"
+                    write_warning(
+                        f"Keeping chapter folder '{os.path.basename(cap)}' because "
+                        f"not all files were migrated: {leftovers}."
+                    )
+                    continue
 
-            for cap in processed_chapters:
                 try:
                     shutil.rmtree(cap, onerror=_remove_readonly)
+                    removed += 1
                 except OSError as exc:
                     fail(f"Cannot remove item '{cap}': {exc}")
             print_color(
-                f"Removed {len(processed_chapters)} processed chapter folder(s).",
+                f"Removed {removed} processed chapter folder(s).",
                 "green",
             )
         else:
@@ -696,6 +1003,7 @@ class MangaOrganizer:
         say("Single Volume: Enter 0 (no volume number in the MOBI title)")
         say("One Volume Only: Enter the same number twice (e.g., 9 9)")
         say("Volume Range: For range input, you'll be asked for starting chapter")
+        say("/convert      - Skip organization and convert existing Volume folders")
         say()
         say("/reset          - Restart the entire process")
         say("/help          - Show this help message")

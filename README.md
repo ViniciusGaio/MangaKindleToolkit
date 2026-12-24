@@ -3,7 +3,8 @@
 Unified tool that organizes manga chapters into volume folders and, optionally,
 converts those volumes into MOBI files for Kindle.
 
-This project combines the two original projects without modifying them:
+This project combines the original organizer and converter flows into a single
+tool, without modifying the original projects:
 
 The new implementation lives in `manga_toolkit/`, with `MangaKindleToolkit.py`
 as the entry point.
@@ -21,6 +22,8 @@ as the entry point.
        chapters** (from the first to the last one found).
    - Enter the same number twice (e.g., `9 9`) to generate **only that
      volume**, asking for its start and end chapters.
+   - Type `/convert` at this prompt to skip all configuration/organization and
+     convert existing `Volume` folders directly (see below).
 3. **Review the configuration summary.**
 4. **Choose delete or copy mode** for the original chapter folders.
 5. **Choose whether to generate MOBI files.**
@@ -44,7 +47,9 @@ as the entry point.
 - [Pillow](https://pypi.org/project/Pillow/) - required only for MOBI generation
   (`pip install pillow`)
 - [Calibre](https://calibre-ebook.com/) - required only for MOBI generation.
-  The converter expects `ebook-convert`.
+  The converter looks for `ebook-convert.exe` at
+  `C:\Program Files\Calibre2\ebook-convert.exe`. If Calibre is installed
+  elsewhere, adjust `CALIBRE_EXECUTABLE` in `manga_toolkit/dependencies.py`.
 
 The organizer itself uses only the Python standard library.
 
@@ -58,6 +63,28 @@ python MangaKindleToolkit.py
 
 The `.bat` finds a Python 3 interpreter, enables UTF-8 console output and keeps
 the window open if the script exits with an error.
+
+## Direct conversion with `/convert`
+
+After selecting the manga root folder, type `/convert` at the **volume prompt**
+(this command is not available in other prompts). It skips chapter
+configuration, the configuration summary, delete/copy mode and organization,
+going straight to MOBI conversion.
+
+Only folders named `Volume` or `Volume X` inside the root are considered.
+After typing `/convert`, choose which volumes to convert:
+
+- `1 3 5` - volumes 1, 3 and 5
+- `1-5` - volumes 1 through 5
+- `0` - the bare `Volume` folder (single volume)
+- Press **Enter** with no input - all Volume folders
+
+If a requested volume does not exist, the tool reports it and asks for the
+selection again. The usual MOBI checks and prompts still apply: Pillow/Calibre
+verification, manga name, author and the optional 3:4 adjustment.
+
+Naming follows the folder: `Volume` generates `<manga name>.mobi`, while
+`Volume X` generates `<manga name> Vol X.mobi`.
 
 ## Folder structure
 
@@ -119,10 +146,12 @@ Manga Directory/
 Before conversion starts, the tool performs a small check:
 
 - Pillow must be importable.
-- `ebook-convert.exe` must exist.
+- `ebook-convert.exe` must exist at the hard-coded Calibre path
+  (`C:\Program Files\Calibre2\ebook-convert.exe` by default).
 
 If either one is missing, the tool prints exactly what is missing and skips
-conversion. The organizer still runs normally.
+conversion. In the normal flow the organizer still runs normally; in `/convert`
+mode the direct conversion is cancelled.
 
 ## Notes
 
@@ -130,14 +159,13 @@ conversion. The organizer still runs normally.
   disabled, images keep their original proportions.
 - The converter only processes the `Volume X` folders created/configured in the
   current run. It does not try to convert leftover `Chapter X` folders when copy
-  mode is used.
+  mode is used. The `/convert` command is the exception: it converts the
+  existing `Volume`/`Volume X` folders selected by the user.
 - `Mobi Files/` is created inside the manga folder and is never scanned as a
   volume.
 - Temporary EPUB files are created in the system temp folder and removed
   automatically after each volume is converted.
 - Processing feedback is shown per volume, not per chapter or per image.
-- The original `ProjectClone/` and `projectConverter/` folders are reference
-  material only and are not modified by this project.
 
 ## Project structure
 

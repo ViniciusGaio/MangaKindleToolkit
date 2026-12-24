@@ -80,15 +80,15 @@ def extract_volume_number(volume_name: str) -> str:
     return match.group(1) if match else volume_name
 
 
-def build_title(
-    manga_name: str, volume_name: str, include_volume: bool = True
-) -> str:
+def build_title(manga_name: str, volume_name: str) -> str:
     """Build the title used in metadata and in the output filename.
 
-    When ``include_volume`` is False (single volume configuration), only the
-    manga name is used, so no "Vol X" suffix is added.
+    The folder name decides whether the volume suffix is present:
+
+    - ``Volume`` (single volume) -> just the manga name
+    - ``Volume 3`` -> ``<manga name> Vol 3``
     """
-    if not include_volume:
+    if not re.search(r"\d", volume_name):
         return manga_name
     return f"{manga_name} Vol {extract_volume_number(volume_name)}"
 
@@ -111,7 +111,8 @@ def get_kindle_dimensions(width: int, height: int) -> tuple[int, int]:
 
 def volume_sort_key(volume_path: Path) -> tuple[int, str]:
     match = re.search(r"(\d+)", volume_path.name)
-    number = int(match.group(1)) if match else 10**9
+    # The bare "Volume" folder (single volume) sorts first.
+    number = int(match.group(1)) if match else 0
     return number, volume_path.name.lower()
 
 
@@ -138,11 +139,18 @@ def _save_as_png(img, output_path: Path) -> None:
 
 def copy_image_as_png(img_path: Path, output_path: Path) -> None:
     """Copy an image to the EPUB folder, guaranteeing real PNG content."""
-    if img_path.suffix.lower() == ".png":
+    Image = _load_pil()
+
+    # Verify the file is actually an image before copying it. A file with a
+    # .png extension may really be a JPEG (or garbage); copying it as-is while
+    # declaring image/png in the EPUB can break readers.
+    with Image.open(img_path) as img:
+        actual_format = img.format
+
+    if img_path.suffix.lower() == ".png" and actual_format == "PNG":
         shutil.copy2(img_path, output_path)
         return
 
-    Image = _load_pil()
     with Image.open(img_path) as img:
         _save_as_png(img, output_path)
 
@@ -151,7 +159,9 @@ def rotate_image_counter_clockwise(img_path: Path, output_path: Path) -> None:
     """Rotate the image 90 degrees counter-clockwise."""
     Image = _load_pil()
     with Image.open(img_path) as img:
-        rotated = img.rotate(-90, expand=True)
+        # PIL rotates counter-clockwise for positive angles, so +90 is the
+        # counter-clockwise direction (a -90 rotation would turn it clockwise).
+        rotated = img.rotate(90, expand=True)
         _save_as_png(rotated, output_path)
 
 
@@ -394,7 +404,6 @@ class MobiConverter:
         manga_name: str,
         author: str,
         resize_to_kindle: bool = True,
-        single_volume: bool = False,
     ) -> List[str]:
         """Convert every existing volume folder and return the generated files."""
         volumes = sorted(
@@ -406,8 +415,18 @@ class MobiConverter:
             write_warning("No volume folders found for MOBI conversion.")
             return []
 
-        output_dir.mkdir(parents=True, exist_ok=True)
-        include_volume = not (single_volume and len(volumes) == 1)
+        if output_dir.exists() and not output_dir.is_dir():
+            write_warning(
+                f"Cannot create output folder '{output_dir}': a file with that "
+                "name already exists. Rename or remove it and try again."
+            )
+            return []
+
+        try:
+            output_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            write_warning(f"Cannot create output folder '{output_dir}': {exc}")
+            return []
 
         say()
         print_color("=== MOBI Generation ===", "cyan")
@@ -415,14 +434,20 @@ class MobiConverter:
 
         generated: List[str] = []
         for volume in volumes:
-            mobi_path = self._process_volume(
-                volume,
-                output_dir,
-                manga_name,
-                author,
-                resize_to_kindle,
-                include_volume,
-            )
+            try:
+                mobi_path = self._process_volume(
+                    volume,
+                    output_dir,
+                    manga_name,
+                    author,
+                    resize_to_kindle,
+                )
+            except Exception as exc:  # one bad volume must not abort the rest
+                write_warning(
+                    f"Skipping volume '{volume.name}' due to an unexpected "
+                    f"error: {exc}"
+                )
+                mobi_path = None
             if mobi_path:
                 generated.append(mobi_path)
 
@@ -441,10 +466,9 @@ class MobiConverter:
         manga_name: str,
         author: str,
         resize_to_kindle: bool,
-        include_volume: bool = True,
     ) -> Optional[str]:
         volume_name = volume_path.name
-        title = build_title(manga_name, volume_name, include_volume)
+        title = build_title(manga_name, volume_name)
 
         images = [
             file
@@ -474,25 +498,44 @@ class MobiConverter:
 
             oebps_dir = epub_dir / "OEBPS"
             pages = []
+            page_num = 0
 
-            for index, img_path in enumerate(images):
-                page_num = index + 1
-                is_cover = index == 0  # First image is the cover
+            for img_path in images:
+                # Number pages only after a successful conversion so a
+                # corrupted/unreadable image leaves no gap in the EPUB.
+                next_page = page_num + 1
+                output_path = oebps_dir / f"image_{next_page}.png"
+                is_cover = page_num == 0  # First usable image is the cover
 
-                output_path = oebps_dir / f"image_{page_num}.png"
-                if is_horizontal(img_path):
-                    rotate_image_counter_clockwise(img_path, output_path)
-                else:
-                    copy_image_as_png(img_path, output_path)
+                try:
+                    if is_horizontal(img_path):
+                        rotate_image_counter_clockwise(img_path, output_path)
+                    else:
+                        copy_image_as_png(img_path, output_path)
 
-                # Resize to the closest 3:4 resolution when requested.
-                if resize_to_kindle:
-                    resize_to_kindle_dimensions(output_path, output_path)
+                    # Resize to the closest 3:4 resolution when requested.
+                    if resize_to_kindle:
+                        resize_to_kindle_dimensions(output_path, output_path)
 
-                xhtml_path = create_xhtml_page(
-                    epub_dir, page_num, f"image_{page_num}.png", is_cover
-                )
+                    xhtml_path = create_xhtml_page(
+                        epub_dir,
+                        next_page,
+                        f"image_{next_page}.png",
+                        is_cover,
+                    )
+                except Exception as exc:
+                    write_warning(
+                        f"Skipping unreadable image '{img_path.name}' in "
+                        f"{volume_name}: {exc}"
+                    )
+                    try:
+                        if output_path.exists():
+                            output_path.unlink()
+                    except OSError:
+                        pass
+                    continue
 
+                page_num = next_page
                 pages.append(
                     {
                         "image_path": output_path,
@@ -501,6 +544,12 @@ class MobiConverter:
                         "is_cover": is_cover,
                     }
                 )
+
+            if not pages:
+                write_warning(
+                    f"No usable images found in {volume_path}; skipping volume."
+                )
+                return None
 
             create_content_opf(epub_dir, title, author, pages)
             create_content_ncx(epub_dir, title, pages)
