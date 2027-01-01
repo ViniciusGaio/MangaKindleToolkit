@@ -95,6 +95,17 @@ def chapter_sort_key(folder_path: str) -> float:
     return number if number is not None else 0.0
 
 
+def _chapter_exists(number: float, chapter_folders: List[str]) -> bool:
+    """Return True when an existing chapter folder matches the number."""
+    for folder in chapter_folders:
+        value = chapter_number(os.path.basename(folder))
+        if value is not None and math.isclose(
+            value, number, rel_tol=0.0, abs_tol=1e-9
+        ):
+            return True
+    return False
+
+
 def scan_volume_folders(
     root_folder: str, warnings: Optional[List[str]] = None
 ) -> Dict[int, str]:
@@ -659,7 +670,7 @@ class MangaOrganizer:
 
                 end_input = read_input(
                     f"{volume_prompt} - Enter the END chapter number "
-                    f"({expected_end_display})"
+                    f"({expected_end_display}; or START END to override)"
                 )
                 end_input = end_input.strip()
 
@@ -697,28 +708,95 @@ class MangaOrganizer:
                     continue
 
                 valid = False
-                try:
-                    end_ch = ps_to_double(end_input)
-                    if current_vol == first_volume:
-                        if end_ch >= start_chapter:
-                            valid = True
-                        else:
+                tokens = end_input.split()
+
+                if len(tokens) == 2:
+                    try:
+                        custom_start = ps_to_double(tokens[0])
+                        end_ch = ps_to_double(tokens[1])
+                    except (ValueError, OverflowError):
+                        write_error(
+                            "Invalid format. Enter an END chapter (e.g., 41) "
+                            "or START END to override (e.g., 31.6 41)."
+                        )
+                    else:
+                        if custom_start < 0 or end_ch < 0:
+                            write_error("Chapter numbers cannot be negative.")
+                        elif end_ch < custom_start:
                             write_error(
-                                f"End chapter must be at least {fmt_num(start_chapter)} "
+                                f"End chapter must be at least "
+                                f"{fmt_num(custom_start)} "
                                 "(start of this volume)."
                             )
-                    else:
-                        if end_ch > prev_end_chapter:
-                            valid = True
                         else:
-                            write_error(
-                                f"End chapter must be greater than {fmt_num(prev_end_chapter)} "
-                                "(end of previous volume)."
-                            )
-                except (ValueError, OverflowError):
-                    write_error(
-                        "Invalid format. Enter a valid chapter number (e.g., 10 or 129.5)."
-                    )
+                            missing_numbers = [
+                                number
+                                for number in (custom_start, end_ch)
+                                if not _chapter_exists(number, chapter_folders)
+                            ]
+                            if missing_numbers:
+                                missing_text = ", ".join(
+                                    fmt_num(number)
+                                    for number in missing_numbers
+                                )
+                                write_error(
+                                    f"Chapter(s) {missing_text} not found in "
+                                    "the chapter folders. Enter existing "
+                                    "chapter numbers."
+                                )
+                            else:
+                                overlapping = None
+                                for other_vol, other_range in volume_ranges.items():
+                                    if other_range is None:
+                                        continue
+                                    other_start, other_end = other_range
+                                    if (
+                                        custom_start <= other_end
+                                        and end_ch >= other_start
+                                    ):
+                                        overlapping = (
+                                            other_vol,
+                                            other_start,
+                                            other_end,
+                                        )
+                                        break
+                                if overlapping is not None:
+                                    other_vol, other_start, other_end = overlapping
+                                    write_error(
+                                        f"Chapters {fmt_num(custom_start)} to "
+                                        f"{fmt_num(end_ch)} overlap Volume "
+                                        f"{fmt_num(other_vol)} (Cap "
+                                        f"{fmt_num(other_start)} to Cap "
+                                        f"{fmt_num(other_end)}). "
+                                        "Chapters already selected cannot be "
+                                        "used again."
+                                    )
+                                else:
+                                    start_chapter = custom_start
+                                    valid = True
+                else:
+                    try:
+                        end_ch = ps_to_double(end_input)
+                        if current_vol == first_volume:
+                            if end_ch >= start_chapter:
+                                valid = True
+                            else:
+                                write_error(
+                                    f"End chapter must be at least {fmt_num(start_chapter)} "
+                                    "(start of this volume)."
+                                )
+                        else:
+                            if end_ch > prev_end_chapter:
+                                valid = True
+                            else:
+                                write_error(
+                                    f"End chapter must be greater than {fmt_num(prev_end_chapter)} "
+                                    "(end of previous volume)."
+                                )
+                    except (ValueError, OverflowError):
+                        write_error(
+                            "Invalid format. Enter a valid chapter number (e.g., 10 or 129.5)."
+                        )
 
                 if valid:
                     if end_ch > last_chapter_num and last_chapter_num > 0:
@@ -1003,6 +1081,7 @@ class MangaOrganizer:
         say("Single Volume: Enter 0 (no volume number in the MOBI title)")
         say("One Volume Only: Enter the same number twice (e.g., 9 9)")
         say("Volume Range: For range input, you'll be asked for starting chapter")
+        say("Chapter Override: At a volume prompt, enter START END (e.g., 31.6 41) to override its start and end chapters")
         say("/convert      - Skip organization and convert existing Volume folders")
         say()
         say("/reset          - Restart the entire process")

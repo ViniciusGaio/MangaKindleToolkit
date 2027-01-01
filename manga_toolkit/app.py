@@ -3,10 +3,11 @@
 Flow:
 1. Organizer configuration (directory, volumes, chapters)
 2. Delete/copy prompt
-3. Optional MOBI generation prompt (metadata + dependency ping)
+3. Optional MOBI conversion prompt (config + dependency/capability checks +
+   metadata)
 4. Final processing confirmation
 5. Organizer processing
-6. MOBI conversion (only when requested and dependencies are available)
+6. KCC conversion (only when requested and checks pass)
 """
 
 from __future__ import annotations
@@ -28,16 +29,19 @@ from .console import (
 )
 from .converter import OUTPUT_FOLDER_NAME, MobiConverter, sanitize_input
 from .dependencies import missing_dependencies
+from .kcc_config import ConfigError, ConversionConfig, load_config
+from .kcc_engine import KCCEngine
 from .organizer import ConvertOnlyRequest, MangaOrganizer, OrganizerConfig
 
 
 @dataclass
 class ConversionSettings:
-    """Metadata collected when the user chooses to generate MOBI files."""
+    """Metadata and configuration collected for KCC conversion."""
 
     manga_name: str
     author: str
-    resize_to_kindle: bool
+    config: ConversionConfig
+    engine: Optional[KCCEngine] = None
 
 
 def _apply_sanitizer(label: str, raw: str) -> str:
@@ -62,7 +66,8 @@ def _prompt_with_default(label: str, default: str) -> str:
         if default:
             return default
         print_color(
-            "  [WARNING] This field cannot be empty or contain only invalid characters.",
+            "  [WARNING] This field cannot be empty or contain only "
+            "invalid characters.",
             "yellow",
         )
 
@@ -78,74 +83,106 @@ def _prompt_required(label: str) -> str:
         if value:
             return value
         print_color(
-            "  [WARNING] This field cannot be empty or contain only invalid characters.",
+            "  [WARNING] This field cannot be empty or contain only "
+            "invalid characters.",
             "yellow",
         )
+
+
+def _load_and_validate_config() -> Optional[ConversionConfig]:
+    """Load the INI configuration and print clear errors when invalid."""
+    try:
+        return load_config()
+    except ConfigError as exc:
+        say()
+        write_warning("Invalid conversion configuration; conversion blocked:")
+        for issue in exc.issues:
+            say(f"  - {issue}")
+        say(
+            "  Fix 'config-manga-conversion.ini' and run again."
+        )
+        return None
 
 
 def _collect_conversion_settings(
     root_folder: str,
 ) -> Optional[ConversionSettings]:
-    """Check dependencies and collect the metadata used by the converter."""
-    missing = missing_dependencies()
+    """Run config, dependency and capability checks before prompting."""
+    config = _load_and_validate_config()
+    if config is None:
+        return None
+
+    missing = missing_dependencies(config.output_format)
     if missing:
         say()
-        write_warning("MOBI generation skipped. Missing dependency(ies):")
+        write_warning("Conversion skipped. Missing dependency(ies):")
         for item in missing:
             say(f"  - {item}")
         return None
 
-    print_color("Dependencies OK. Collecting MOBI metadata...", "green")
+    engine = KCCEngine()
+    capabilities = engine.capabilities()
+    issues = engine.check_compatibility(config)
+    if issues:
+        say()
+        write_warning(
+            "Conversion blocked: the KCC found does not support all active "
+            "options or is older than the minimum version (13.0.4)."
+        )
+        say(f"  KCC found: {capabilities.executable or 'unknown'} "
+            f"(version {capabilities.version or 'unknown'})")
+        for issue in issues:
+            say(f"  - {issue.message()}")
+        say("  Update KCC to 13.0.4 or newer or adjust the .ini file.")
+        return None
+
+    config_name = (
+        config.source_path.name if config.source_path is not None else "config"
+    )
+    print_color(
+        f"Configuration: {config_name} — profile {config.device_profile}, "
+        f"format {config.output_format}",
+        "cyan",
+    )
+    say("Active options:")
+    for line in config.describe_active():
+        say(f"  - {line}")
+    for warning in config.warnings():
+        write_warning(warning)
+
+    print_color("Dependencies OK. Collecting conversion metadata...", "green")
     say()
 
     default_name = os.path.basename(os.path.normpath(root_folder)) or root_folder
     manga_name = _prompt_with_default("Manga name", default_name)
     author = _prompt_required("Author name")
-
     say()
-    say(
-        "Adjusting images to 3:4 improves Kindle display, "
-        "but increases processing time."
-    )
-    resize_answer = read_input(
-        "Adjust image aspect ratio to 3:4 (Kindle standard)? (Y/N)"
-    ).strip()
 
-    if resize_answer.lower() == "/reset":
-        request_restart()
-
-    resize_to_kindle = is_yes(resize_answer)
-    if resize_to_kindle:
-        print_color("3:4 adjustment enabled.", "green")
-    else:
-        print_color(
-            "3:4 adjustment disabled; images keep their original aspect ratio.",
-            "yellow",
-        )
-
-    say()
     return ConversionSettings(
         manga_name=manga_name,
         author=author,
-        resize_to_kindle=resize_to_kindle,
+        config=config,
+        engine=engine,
     )
 
 
 def _configure_conversion(root_folder: str) -> Optional[ConversionSettings]:
-    """Ask whether to convert and collect the metadata used by the converter."""
+    """Ask whether to convert and collect validated settings."""
     say()
-    print_color("=== MOBI Options ===", "cyan")
-    say("Generating MOBI files requires:")
-    say("  - Pillow (image rotation/detection)  -> pip install pillow")
-    say("  - Calibre's ebook-convert")
+    print_color("=== Conversion Options ===", "cyan")
+    say("Generating output files requires:")
+    say("  - KCC CLI v13.0.4+ (kcc-c2e)  -> tools/kcc/kcc-c2e.exe or KCC_C2E_PATH")
+    say("  - KindleGen                  -> PATH or KINDLEGEN_PATH (for MOBI)")
+    say("  - config-manga-conversion.ini in the project root")
     say()
     print_color(
-        "These dependencies will be checked before collecting the MOBI metadata.",
+        "Configuration, dependencies and KCC compatibility are checked before "
+        "collecting the conversion metadata.",
         "yellow",
     )
     say()
 
-    answer = read_input("Generate MOBI files after processing? (Y/N)").strip()
+    answer = read_input("Generate output files after processing? (Y/N)").strip()
 
     if answer.lower() == "/reset":
         request_restart()
@@ -156,13 +193,13 @@ def _configure_conversion(root_folder: str) -> Optional[ConversionSettings]:
     settings = _collect_conversion_settings(root_folder)
     if settings is None:
         print_color(
-            "Continuing with organization only. "
-            "Install the missing dependency(ies) and run again to generate MOBI files.",
+            "Continuing with organization only. Fix the issue and run again "
+            "to generate the output files.",
             "yellow",
         )
         return None
 
-    print_color("MOBI files will be generated after processing.", "green")
+    print_color("Output files will be generated after processing.", "green")
     return settings
 
 
@@ -171,16 +208,15 @@ def _convert_volumes(
     volume_paths: List[Path],
     settings: ConversionSettings,
 ) -> None:
-    """Run the MOBI converter over the given volume folders."""
+    """Run the KCC converter over the given volume folders."""
     output_dir = Path(root_folder) / OUTPUT_FOLDER_NAME
 
-    converter = MobiConverter()
+    converter = MobiConverter(settings.config, settings.engine)
     converter.convert(
         volume_paths=volume_paths,
         output_dir=output_dir,
         manga_name=settings.manga_name,
         author=settings.author,
-        resize_to_kindle=settings.resize_to_kindle,
     )
 
 
@@ -188,7 +224,7 @@ def _run_conversion(config: OrganizerConfig, settings: ConversionSettings) -> No
     """Convert only the volumes that were processed in this run."""
     volume_numbers = config.processed_volume_numbers
     if not volume_numbers:
-        write_warning("No processed volumes were found; skipping MOBI generation.")
+        write_warning("No processed volumes were found; conversion skipped.")
         return
 
     root = Path(config.root_folder)
@@ -201,8 +237,10 @@ def _run_conversion(config: OrganizerConfig, settings: ConversionSettings) -> No
 def _run_convert_only(root_folder: str, volume_paths: List[Path]) -> None:
     """Handle the /convert command: convert existing volumes, no organization."""
     say()
-    print_color("=== Direct MOBI Conversion ===", "cyan")
-    print_color("Skipping volume configuration and chapter organization.", "yellow")
+    print_color("=== Direct Conversion ===", "cyan")
+    print_color(
+        "Volume configuration and chapter organization skipped.", "yellow"
+    )
     say()
     print_color("Volumes selected for conversion:", "cyan")
     for volume_path in volume_paths:
@@ -211,7 +249,7 @@ def _run_convert_only(root_folder: str, volume_paths: List[Path]) -> None:
     settings = _collect_conversion_settings(root_folder)
     if settings is None:
         print_color(
-            "Conversion stopped. Install the missing dependency(ies) and run again.",
+            "Conversion cancelled. Fix the issue above and run again.",
             "yellow",
         )
         pause()
@@ -222,7 +260,7 @@ def _run_convert_only(root_folder: str, volume_paths: List[Path]) -> None:
     say()
     print_color("=== All Done ===", "cyan")
     print_color(f"Manga folder: {root_folder}", "green")
-    print_color(f"MOBI files folder: {Path(root_folder) / OUTPUT_FOLDER_NAME}", "green")
+    print_color(f"Output folder: {Path(root_folder) / OUTPUT_FOLDER_NAME}", "green")
     pause()
 
 
@@ -254,7 +292,7 @@ def run_once() -> None:
     print_color(f"Manga folder: {config.root_folder}", "green")
     if conversion_settings is not None:
         print_color(
-            f"MOBI files folder: {Path(config.root_folder) / OUTPUT_FOLDER_NAME}",
+            f"Output folder: {Path(config.root_folder) / OUTPUT_FOLDER_NAME}",
             "green",
         )
 
